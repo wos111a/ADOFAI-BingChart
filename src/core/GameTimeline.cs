@@ -37,6 +37,17 @@ namespace BingChart
 
     public static class GameTimelineKit
     {
+        // 离线解析产生的是音频文件内的时间。缺少游戏表时，先把它转换到游戏时钟。
+        internal static bool UseChartClock(ParsedChart chart)
+        {
+            if (chart==null || chart.Notes.Count==0 || !chart.HasTiming || chart.GameAudioOrigin.HasValue) return false;
+            double origin=chart.OffsetMs*.001-chart.CountdownTicks*60d/chart.BaseBpm;
+            if (double.IsNaN(origin) || Math.Abs(origin)>Math.Max(30,chart.Notes[chart.Notes.Count-1].Time)) return false;
+            foreach (var note in chart.Notes) note.Time-=origin;
+            chart.GameAudioOrigin=origin;
+            return true;
+        }
+
         /// <summary>
         /// 用游戏时刻表替换离线音符序列。
         /// 返回 null = 成功；返回字符串 = 失败原因（调用方退回离线时间轴）。
@@ -97,7 +108,23 @@ namespace BingChart
             }
 
             // ---- 3) 偏移与吻合率（诊断用）----
-            double shift = Dsp.EstimateSetShift(oa, ga, 1.5);
+            // offset 对应倒计时终点。起手转弯可能使首砖提前或推后半拍。
+            // 用实测首砖验证公式，遇到特殊倒计时或另一个起点时沿用首砖锚点。
+            pc.GameAudioOrigin = null;
+            if (pc.TileCount > 0 && gt.Seq[keep[0]] == 1 && !gt.Mid[keep[0]])
+            {
+                double zero = ga[0];
+                if (pc.CountdownTicks >= 0 && pc.BaseBpm > 0)
+                {
+                    double countdown = pc.CountdownTicks * 60.0 / pc.BaseBpm;
+                    if (Math.Abs(ga[0] - countdown - pc.FirstTurnSec) < .003)
+                        zero = countdown;
+                }
+                pc.GameAudioOrigin = pc.OffsetMs * .001 - zero;
+            }
+            if (pc.GameAudioOrigin.HasValue && !(Math.Abs(pc.GameAudioOrigin.Value)<Math.Max(30,spanGame*scale)))
+                pc.GameAudioOrigin=null;
+            double shift = pc.GameAudioOrigin ?? Dsp.EstimateSetShift(oa, ga, 1.5);
             double rate = Dsp.SetShiftMatchRate(oa, ga, shift, 0.030);
 
             // 剔掉整体偏移后的残差 —— 这就是「我离线那条时间轴」的真实精度
@@ -131,7 +158,7 @@ namespace BingChart
                 int taps = gt.Taps[gi];
                 if (taps <= 0) taps = 1;
 
-                // 匀速段（雪花）：前后连续 >=8 块速度倍率相同
+                // 恒定 BPM 段：前后连续 >=8 块速度倍率相同
                 bool constBpm = false;
                 if (n >= 16)
                 {

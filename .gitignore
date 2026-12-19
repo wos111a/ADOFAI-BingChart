@@ -15,3 +15,14 @@ config.json.bak
 .vscode/
 *.user
 Thumbs.db
+
+**/obj/
+**/bin/
+BingChart.dll
+BingChart.dll.*.cache
+*.zip
+*.log
+*.tsv
+audio/*.wav
+!audio/冰.wav
+dist/

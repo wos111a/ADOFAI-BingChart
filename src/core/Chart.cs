@@ -27,7 +27,7 @@ namespace BingChart
         public bool GeometricTap;  // 几何兜底判定的双押
         public bool IsMidspin;     // 中旋砖（三角块），也要按键
         public int PressCount;     // 最终押数 = max(Multitap, GeometricTap?2:1)
-        public bool ConstantBpm;   // 是否处于 BPM 恒定段（匀速/雪花段）
+        public bool ConstantBpm;   // 是否处于 BPM 恒定段
         public double Semitone;    // 最终音高偏移
     }
 
@@ -37,8 +37,16 @@ namespace BingChart
         public int Version;
         public string Song = "";
         public string Artist = "";
+        public string SongFilename = "";
         public double BaseBpm = 100.0;
         public double OffsetMs;
+        public int CountdownTicks = -1;
+        public bool HasSongOffset;
+        public bool HasTiming { get { return HasSongOffset && CountdownTicks>=0 && BaseBpm>0; } }
+        // 非向右起步时，第一块落砖与谱面第零拍的间隔，单位为秒。
+        public double FirstTurnSec;
+        // 原曲文件中的秒数 = 游戏 entryTime + 此值。仅在首个可落砖与谱面首砖对应时有效。
+        public double? GameAudioOrigin;
 
         public double[] Angles;    // 每砖角度，999 = 三角块
         public char[] PathChars;   // 原始字符（可能为 null）
@@ -84,12 +92,15 @@ namespace BingChart
             JVal st = root.Get("settings");
             if (st != null)
             {
-                c.Version = st.Get("version").IntOr(0);
-                c.Song = StripTags(st.Get("song").StrOr(""));
-                c.Artist = StripTags(st.Get("artist").StrOr(""));
-                c.BaseBpm = st.Get("bpm").NumOr(100.0);
+                c.Version = (st.Get("version")?.IntOr(0) ?? 0);
+                c.SongFilename = (st.Get("songFilename")?.StrOr("") ?? "");
+                c.Song = StripTags((st.Get("song")?.StrOr("") ?? ""));
+                c.Artist = StripTags((st.Get("artist")?.StrOr("") ?? ""));
+                c.BaseBpm = (st.Get("bpm")?.NumOr(100.0) ?? 100.0);
                 if (c.BaseBpm <= 0.0001) c.BaseBpm = 100.0;
-                c.OffsetMs = st.Get("offset").NumOr(0.0);
+                c.CountdownTicks = st.Get("countdownTicks")?.IntOr(-1) ?? -1;
+                c.HasSongOffset = st.Get("offset") != null;
+                c.OffsetMs = (st.Get("offset")?.NumOr(0.0) ?? 0.0);
             }
 
             c.Angles = ExtractAngles(root);
@@ -98,7 +109,7 @@ namespace BingChart
             JVal pd = root.Get("pathData");
             if (pd != null && pd.K == JVal.Kind.Str) c.PathChars = pd.S.ToCharArray();
 
-            BuildTimeline(c, root.Get("actions").ArrOrEmpty());
+            BuildTimeline(c, root.Get("actions")?.ArrOrEmpty() ?? new List<JVal>());
             return c;
         }
 
@@ -155,29 +166,29 @@ namespace BingChart
             {
                 // 注意：IntOr/NumOr 是「取本节点的值」，必须先 Get("floor") 拿到子节点。
                 // 写成 a.IntOr(-1) 会在 action 对象本身取值，永远返回默认值 -> 所有事件被丢掉。
-                int f = a.Get("floor").IntOr(-1);
+                int f = (a.Get("floor")?.IntOr(-1) ?? -1);
                 if (f < 0 || f >= n) continue;
-                string etype = a.Get("eventType").StrOr("");
+                string etype = (a.Get("eventType")?.StrOr("") ?? "");
                 if (etype == "Twirl") isTwirl[f] = true;
                 else if (etype == "SetSpeed")
                 {
-                    if (a.Get("speedType").StrOr("Bpm") == "Bpm")
+                    if ((a.Get("speedType")?.StrOr("Bpm") ?? "Bpm") == "Bpm")
                     {
-                        setBpm[f] = a.Get("beatsPerMinute").NumOr(0.0);   // >0 = 赋值
+                        setBpm[f] = (a.Get("beatsPerMinute")?.NumOr(0.0) ?? 0.0);   // >0 = 赋值
                     }
                     else
                     {
                         // Multiplier 型：**乘当前 BPM**（不是 beatsPerMinute 字段 × mult）。
                         // 官方文档措辞含糊，但实测：累乘才能对上音频时长
                         // （2574226222：累乘 148.3s vs 音频 153.3s；字段×mul 会算出 202s）。
-                        double mul = a.Get("bpmMultiplier").NumOr(1.0);
+                        double mul = (a.Get("bpmMultiplier")?.NumOr(1.0) ?? 1.0);
                         if (mul > 0) setBpm[f] = -mul;                          // 负号 = 累乘标记
                     }
                 }
-                else if (etype == "Pause") { hasPause[f] = true; pauseBeats[f] = a.Get("duration").NumOr(0.0); }
-                else if (etype == "Hold") holdBeats[f] = a.Get("duration").NumOr(0.0);
-                else if (etype == "Multitap" || etype == "MultiTap") multitap[f] = Math.Max(1, a.Get("count").IntOr(2));
-                else if (etype == "MultiPlanet") multitap[f] = Math.Max(multitap[f], a.Get("count").IntOr(3));
+                else if (etype == "Pause") { hasPause[f] = true; pauseBeats[f] = (a.Get("duration")?.NumOr(0.0) ?? 0.0); }
+                else if (etype == "Hold") holdBeats[f] = (a.Get("duration")?.NumOr(0.0) ?? 0.0);
+                else if (etype == "Multitap" || etype == "MultiTap") multitap[f] = Math.Max(1, (a.Get("count")?.IntOr(2) ?? 2));
+                else if (etype == "MultiPlanet") multitap[f] = Math.Max(multitap[f], (a.Get("count")?.IntOr(3) ?? 3));
             }
 
             // BPM 传播：Bpm 型赋值，Multiplier 型累乘当前
@@ -191,7 +202,7 @@ namespace BingChart
                 bpm[i] = cur;
             }
 
-            // 匀速段（雪花）：BPM 恒定且**持续 8 块以上**才算一段。
+            // 恒定 BPM 段：BPM 恒定且**持续 8 块以上**才算一段。
             // 只看 3~4 块会把每个平台期都算进去，判定就失去意义了。
             var constRun = new bool[n];
             {
@@ -222,73 +233,95 @@ namespace BingChart
             for (int i = 0; i < n; i++) if (c.Angles[i] == Triangle) c.TriangleCount++;
 
             // 时间轴
-            var timeMs = new double[n];
+            //
+            // ★★ 这里以前有个严重 bug：中旋砖（三角块）直接写了 timeMs[i]，但**没有推进累加器 t**。
+            //    于是下一块砖从旧的 t 继续累加，算出来的时刻可能**比中旋那块还小 → 时间倒流**。
+            //    实测 5.7 万个相邻间隔里有 278 处 <=0，还有近 20% 的间隔小到 40ms 以下，
+            //    直接把「多押判定」带偏（约 30% 的音符被误判成双押、全部 +2 半音 → 音高一片乱）。
+            //
+            //    正确做法分两遍：
+            //      第一遍：只算**真正落砖**（非中旋）的时刻，累加器正常推进 → 天然严格递增；
+            //      第二遍：中旋砖放在「上一块落砖」和「下一块落砖」的**中点**
+            //              （中旋砖在画面上就位于这两块之间，玩家是在经过它时按下的）。
+            var timeMs = new double[n];          // 毫秒；中旋先留 NaN，第二遍再填
+            var needArr = new double[n];         // 每块砖的 neededAngle（报告用）
+            for (int i = 0; i < n; i++) timeMs[i] = double.NaN;
             double t = c.OffsetMs;
             double startAngle = 180.0;
-            int noteIdx = 0;
-            double prevNeeded = -1;
 
             for (int i = 0; i < n; i++)
             {
                 double ang = c.Angles[i];
-                if (ang == Triangle)
-                {
-                    // ★ 中旋（三角块）**也是要按的**！wiki：中旋砖块玩家需要在经过时点击一次，
-                    //   而且「一个中旋方块算 2 个物量」——所以它必须出冰音，不能跳过。
-                    //   时间取「上一砖和下一砖之间的中点」：玩家是在星球经过它时按下的。
-                    double prevT = (i > 0) ? timeMs[i - 1] : t;
-                    // 先看下一砖要多久（用当前 BPM 估一个旋转时间），取一半
-                    double half = 30.0 / Math.Max(1.0, bpm[i]);   // 半拍（180°/2）的秒数
-                    timeMs[i] = prevT + half * 1000.0;
-                    c.Notes.Add(new Note
-                    {
-                        Index = noteIdx++,
-                        TileIndex = i,
-                        Time = timeMs[i] / 1000.0,
-                        NeededAngle = 0,
-                        Bpm = bpm[i],
-                        Multitap = multitap[i],
-                        ConstantBpm = constRun[i],
-                        IsMidspin = true
-                    });
-                    continue;                       // 中旋仍然不更新 startAngle（下一砖的角度从更早那块算）
-                }
+                if (ang == Triangle) continue;    // 中旋第二遍处理，这里不推进时间
 
                 double need = clockwise[i] ? (startAngle - ang) : (ang - startAngle);
                 while (need < 0.00005) need += 360.0;
                 need %= 360.0;
                 if (need < 0.00005) need = 360.0;
 
-                double ms = need / 180.0 * 60000.0 / bpm[i];
-                if (i > 0) t += ms;
+                double ms = need / 180.0 * 60000.0 / Math.Max(1e-9, bpm[i]);
+                if (ms < 0) ms = 0;
+                if (i == 0)
+                {
+                    c.FirstTurnSec = (need / 180.0 - 1) * 60.0 / bpm[0];
+                    t += 1000 * c.FirstTurnSec;
+                }
+                else t += ms;
 
-                if (hasPause[i]) t += 60000.0 / bpm[i] * (pauseBeats[i] + 1.0);
-                else if (holdBeats[i] > 0) t += 2.0 * 60000.0 / bpm[i] * holdBeats[i];
+                if (hasPause[i]) t += 60000.0 / Math.Max(1e-9, bpm[i]) * pauseBeats[i];
+                else if (holdBeats[i] > 0) t += 2.0 * 60000.0 / Math.Max(1e-9, bpm[i]) * holdBeats[i];
 
                 timeMs[i] = t;
+                needArr[i] = need;
 
-                var note = new Note
-                {
-                    Index = noteIdx++,
-                    TileIndex = i,
-                    Time = t / 1000.0,
-                    NeededAngle = need,
-                    Bpm = bpm[i],
-                    Multitap = multitap[i],
-                    ConstantBpm = constRun[i]
-                };
-                c.Notes.Add(note);
-
-                if (i > 0) c.SpeedFloors.Add(i);   // 仅用于统计
-                prevNeeded = need;
-
-                // 更新 startAngle
+                // 更新 startAngle（中旋不更新，所以这里只看下一块是不是中旋）
                 if (i + 1 < n && c.Angles[i + 1] == Triangle) startAngle = ang;
                 else startAngle = Norm360(180.0 + ang);
             }
 
+            // 第二遍：中旋砖 = 前后两块落砖的中点
+            for (int i = 0; i < n; i++)
+            {
+                if (c.Angles[i] != Triangle) continue;
+                int p = i - 1; while (p >= 0 && double.IsNaN(timeMs[p])) p--;
+                int q = i + 1; while (q < n && double.IsNaN(timeMs[q])) q++;
+                if (p >= 0 && q < n) timeMs[i] = (timeMs[p] + timeMs[q]) * 0.5;   // 中点
+                else if (p >= 0)
+                {
+                    double beat = 60000.0 / Math.Max(1e-9, bpm[i]);
+                    timeMs[i] = timeMs[p] + beat * 0.5;
+                }
+                else if (q < n)
+                {
+                    double beat = 60000.0 / Math.Max(1e-9, bpm[q]);
+                    timeMs[i] = timeMs[q] - beat * 0.5;
+                }
+                else timeMs[i] = t;
+            }
+
+            // 第三遍：按原始砖序生成音符（中旋也要出冰音 —— wiki：中旋砖算 2 个物量）
+            int noteIdx = 0;
+            for (int i = 0; i < n; i++)
+            {
+                bool mid = (c.Angles[i] == Triangle);
+                c.Notes.Add(new Note
+                {
+                    Index = noteIdx++,
+                    TileIndex = i,
+                    Time = timeMs[i] / 1000.0,
+                    NeededAngle = needArr[i],
+                    Bpm = bpm[i],
+                    Multitap = multitap[i],
+                    ConstantBpm = constRun[i],
+                    IsMidspin = mid
+                });
+            }
+
+            c.SpeedFloors.Clear();
+            for (int i = 1; i < n; i++) c.SpeedFloors.Add(i);   // 仅用于统计
+
             // PressCount 留给 IceChartBuilder 计算：那里才知道音频分析结果，
-            // 也才知道用户配的 BPM 分档阈值。
+            // 也才知道用户配的阈值。
             for (int k = 0; k < c.Notes.Count; k++) c.Notes[k].PressCount = 1;
         }
 

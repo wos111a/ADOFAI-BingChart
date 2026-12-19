@@ -1,0 +1,9 @@
+冰谱 Mod 界面素材
+
+ice.png、ice_128.png、ice_small.png 和 ice_32.png
+冰块图标取自 Noto Color Emoji 的 ICE 表情图形 U+1F9CA。
+原项目 https://github.com/googlefonts/noto-emoji
+许可文本见 Apache-2.0.txt。图形经裁剪、增加留白和缩放。
+
+lang_ko.png、lang_ko_32.png 和 lang_ko_64.png 为韩语切换按钮图案。
+界面圆角、齿轮和飘雪由程序绘制。

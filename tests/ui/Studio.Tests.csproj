@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\..\src\core\*.cs" />
+    <Compile Include="..\..\src\ui\Canvas.cs;..\..\src\ui\Pages.cs;..\..\src\ui\Controls.cs;..\..\src\ui\TuningDemo.cs" />
+    <Compile Include="Program.cs" />
+  </ItemGroup>
+</Project>

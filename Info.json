@@ -2,7 +2,7 @@
   "Id": "BingChart",
   "DisplayName": "Bing Chart - 冰谱",
   "Author": "By wos111(机人)",
-  "Version": "1.0.0",
+  "Version": "1.1",
   "Requirements": [],
   "AssemblyName": "BingChart.dll",
   "EntryMethod": "BingChart.ModMain.Load",

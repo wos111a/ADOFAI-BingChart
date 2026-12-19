@@ -2,9 +2,9 @@
 //
 // 职责：
 //   1. 侦测当前关卡（scnGame.levelPath / levelData），关卡编辑器也支持
-//   2. 快捷键（默认 左Ctrl+Tab）= 启动冰谱转换。不按就完全不干预，原曲照旧
+//   2. 快捷键（默认 左Ctrl+Tab）= 打开设置。仅点击面板按钮才开始转换
 //   3. 转换在后台线程跑，产物写 %temp%\BingChart\<关卡名>\（ice.wav / ice.ogg / report.txt）
-//   4. 转换完成后静音原曲、播放冰谱，跟随游戏播放头同步
+//   4. 转换完成后按混音设置播放冰谱，跟随游戏播放头同步
 //   5. 退出关卡 -> 还原原曲 + 删除该关卡的临时产物
 //   6. UMM 面板只留「设置」图形按钮 + 语言；点开是游戏内全屏设置页
 using System;
@@ -21,64 +21,29 @@ using UnityModManagerNet;
 
 namespace BingChart
 {
-    public class Config
+    public static partial class ModMain
     {
-        public bool Enabled = true;
-        public float Volume = 0.85f;
-        // ★ 混合方式：true=叠加（原曲保留+冰音），false=替换（只有冰音）。默认叠加
-        public bool MixOverlay = true;
-        public float OriginalVolume = 1.00f;
-        public float IceVolume = 0.60f;
-        // 专业设置
-        public float IceLengthMs = 120f;          // 冰音裁到多长（0=不裁）
-        public float DensityCompensation = 0.5f;  // 密集段落降音量强度
-        public float ExtraOffsetMs = 0f;          // 对齐微调（转换时用，改了要重新转换）
-        public float PlaybackOffsetMs = 0f;       // 播放微调（边听边调，不用重新转换）
-        // 音高（相对开头基准音）
-        public bool PitchRelative = true;
-        public float PitchCompress = 3.0f;
-        public float PitchMaxSemitone = 7.0f;
-        public float PitchLowHz = 70f;
-        public float PitchHighHz = 1200f;
-        public float OpeningPercent = 8f;         // 用开头百分之几当基准
-        public string IceFile = "冰.wav";
-        public string HotkeyMain = "LeftControl";
-        public string HotkeySub = "Tab";
-        public int LangIndex = 0;                 // 0中文 1English 2한국어
-
-        public bool AutoSwitch = true;           // 转完自动切冰谱
-        public bool ShowHintOnFail = true;       // 失败/重进时弹操作说明
-
-        public float PressSemitone2 = 2f;
-        public float PressSemitone3 = 3f;
-        public float PressSemitone4 = 4f;
-        public bool UseConstantSegmentPitch = true;
-        public float ConstantAudioWeight = 0.90f;
-        public float ConstantMaxShift = 2f;
-
-        public bool MultiTapUseAudio = true;
-        /// <summary>★多押主判据：相邻两砖间隔小于这个毫秒数就算"几乎同时按两下"。默认 40ms。</summary>
-        public float MultiTapGapMs = 40f;
-        public int MultiTapMaxCluster = 4;      // 最多算到几押
-
-        public bool ChartOnlyFallback = true;    // 无音频时只按轨道转
-        public float TailSeconds = 2f;
-        public float OnsetSensitivity = 1f;
-    }
-
-    public static class ModMain
-    {
-        public const string Version = "1.0.0";
-        /// <summary>反馈 / 交流 QQ 群（设置页有按钮可以直接打开）。</summary>
-        public const string QqGroupUrl =
-            "https://qm.qq.com/cgi-bin/qm/qr?k=XGwqmZVTbRTdm5SrmZA_JSl1e6OrBii-&group_code=807651876";
+        public const string Version = "1.1";
+        /// <summary>反馈 / 交流 QQ 群号。
+        /// ★用户要求：**只显示/复制群号，不要跳转网页**（所以这里不再存 URL）。</summary>
+        public const string QqGroupNumber = "693813779";
+        /// <summary>把群号复制到剪贴板（Unity 自带 systemCopyBuffer）。</summary>
+        public static void CopyQqGroup()
+        {
+            try
+            {
+                GUIUtility.systemCopyBuffer = QqGroupNumber;
+                Overlay.Toast("已复制群号 " + QqGroupNumber);
+                if (Entry != null) Entry.Logger.Log("[BingChart] 已复制 QQ 群号 " + QqGroupNumber);
+            }
+            catch (Exception e) { LastError = "复制群号失败: " + e.Message; }
+        }
         public static Config cfg = new Config();
         public static UnityModManager.ModEntry Entry;
         public static string ModPath;
 
         public static int FirstRun = 0;             // 0 -> 1，之后永远是 1
-        public static bool HintNeverAgain = false;  // 勾了「不再提醒」
-        public static bool hintAcknowledged = false;
+        // ★首次提示相关的运行时状态（永久关闭 / 本次已看过 / 是否打开）随提示一起删掉了。
 
         public static string CurrentSongKey = "";
         public static string CurrentLevelDir = "";
@@ -101,25 +66,41 @@ namespace BingChart
         static bool errorDismissed;
         public static int CurrentNoteCount;
         public static string ConvertStep = "";
-        static float cardUntil;
+        // 打开谱子时不再弹「已识别谱面」卡片（用户要求，只在转换中/出错时显示）。
 
-        /// <summary>0=不显示 1=识别到谱面 2=转换中 3=出错。出错优先，其次是转换中。</summary>
+        /// <summary>0=不显示 2=转换中 3=出错。出错优先，其次是转换中。
+        /// ★用户要求：打开谱子时那个「已识别谱面」提示不要了 —— 卡片只在转换中/出错时出现。</summary>
         public static int CardMode
         {
             get
             {
                 if (LastError.Length > 0 && !errorDismissed) return 3;
                 if (Converting) return 2;
-                if (Time.unscaledTime < cardUntil && CurrentSongKey.Length > 0) return 1;
                 return 0;
             }
         }
 
         public static void DismissError() { errorDismissed = true; }
-        static volatile bool pendingAttach = false;
+        // 后台任务只写自己的结果。主线程在关卡侦测后接收，已离开的关卡不能挂到新歌上。
+        sealed class Conversion
+        {
+            public string Directory;
+            public double AudioOrigin;
+            public Config Settings;
+            public string Pitch = "", Source = "";
+            public volatile string Step = "1/4 解析谱面…";
+            public volatile float Progress = 0.05f;
+            public volatile bool Done;
+            public volatile bool Discard;
+            public string Error = "", Report = "", Elapsed = "";
+        }
+        static Conversion activeConversion;
+        static double convertedOrigin;
+        static bool pendingManualAttach;
+        static Component levelComponent;
+        static int sceneHandle;
 
         public static bool UiSettingsOpen = false;
-        public static bool UiHintOpen = false;
         public static int CaptureMode = 0;
         public static string UiAction = "";
         public static int LangIndex { get { return cfg.LangIndex; } set { cfg.LangIndex = value; SaveConfig(); } }
@@ -135,6 +116,10 @@ namespace BingChart
         public static int restarts;
         public static int syncJumps;
         public static long Heartbeat;
+        // ★把冰音对齐到「原曲自己的播放头」的自校准器（引擎无关，见 core/MusicClockAlign.cs）。
+        //   实测 songposition_minusi 恒定比原曲 AudioSource.time 早 ~65ms，
+        //   跟着前者走会让每一颗冰音都晚 ~65ms —— 就是用户说的「踩音不准」。
+        static readonly MusicClockAlign musicAlign = new MusicClockAlign();
 
         // ================= 入口 =================
         public static bool Load(UnityModManager.ModEntry mod)
@@ -153,9 +138,7 @@ namespace BingChart
             if (FirstRun == 0)
             {
                 FirstRun = 1;
-                hintAcknowledged = false;
                 SaveConfig();
-                mod.Logger.Log("[BingChart] 首次运行，将显示一次操作说明");
             }
 
             mod.Logger.Log("[BingChart] v" + Version + " loaded. ice=" + cfg.IceFile
@@ -169,11 +152,11 @@ namespace BingChart
             {
                 Heartbeat++;
                 FlushLogs();
-                if (pendingAttach) { pendingAttach = false; RunPendingAttach(); }
-                BlockEditorKeys(UiHintOpen || UiSettingsOpen);
                 DetectLevel();
+                PollConversion();
                 HandleActions();
                 HandleHotkey();
+                BlockEditorKeys(UiSettingsOpen);
                 HandleCapture();
                 SyncPlayback();
             }
@@ -185,20 +168,22 @@ namespace BingChart
 
         static void DetectLevel()
         {
-            string scene = "";
-            try { scene = SceneManager.GetActiveScene().name; } catch { return; }
-
-            if (scene != lastScene)
+            Scene scene;
+            try { scene = SceneManager.GetActiveScene(); } catch { return; }
+            if (scene.handle != sceneHandle || scene.name != lastScene)
             {
-                lastScene = scene;
+                sceneHandle = scene.handle;
+                lastScene = scene.name;
+                editorBlocked = false;
                 LeaveLevel();
                 if (Entry != null)
-                    Entry.Logger.Log("[BingChart] 场景切换 -> " + scene
+                    Entry.Logger.Log("[BingChart] 场景切换 -> " + lastScene
                         + (InLevelScene() ? "（可转换场景）" : "（非游玩场景，暂不绑定）"));
             }
 
-            // 不只在场景变化时试：编辑器里谱面可能是后来才打开的，所以要持续重试
-            if (CurrentSongKey.Length == 0 && InLevelScene()) BindLevel();
+            if (!InLevelScene()) return;
+            if (CurrentSongKey.Length == 0) BindLevel();
+            WatchLevel();
         }
 
         public static bool InLevelScene()
@@ -222,30 +207,30 @@ namespace BingChart
 
             CurrentLevelDir = info.dir;
             CurrentChartPath = info.chart;
-            CurrentAudioPath = info.audio;
+            CurrentAudioPath = "";
             CurrentSongTitle = info.title;
             CurrentSongKey = MakeKey(info.chart, info.title);
-            ConvertDir = Path.Combine(Path.GetTempPath(), "BingChart", SafeName(CurrentSongKey));
+            if (CurrentSongKey.Length == 0) CurrentSongKey = "level";
 
             CurrentNoteCount = 0;
             try
             {
                 var pc = ChartReader.Load(info.chart);
                 if (pc == null) LastError = "谱面解析失败（格式不支持）：" + Path.GetFileName(info.chart);
-                else CurrentNoteCount = pc.Notes.Count;
+                else
+                {
+                    CurrentNoteCount = pc.Notes.Count;
+                    density = GetDensity(pc);
+                    CurrentAudioPath = LevelFiles.Song(info.chart, pc.SongFilename, info.audio) ?? "";
+                }
             }
             catch (Exception e) { LastError = "谱面读取出错: " + e.Message; }
 
-            cardUntil = Time.unscaledTime + 3.5f;
-
             Entry.Logger.Log("[BingChart] 绑定关卡成功: " + CurrentSongTitle
                 + " | 谱面=" + Path.GetFileName(info.chart)
-                + " | 音频=" + (string.IsNullOrEmpty(info.audio) ? "无" : Path.GetFileName(info.audio))
+                + " | 音频=" + (string.IsNullOrEmpty(CurrentAudioPath) ? "无" : Path.GetFileName(CurrentAudioPath))
                 + " | 音符=" + CurrentNoteCount
                 + " | 目录=" + info.dir + " | 方式=" + info.how);
-
-            if (!hintAcknowledged && !HintNeverAgain && cfg.ShowHintOnFail)
-                UiHintOpen = true;
         }
 
         class LevelInfo
@@ -255,38 +240,29 @@ namespace BingChart
 
         static bool loggedLocateFail;
 
-        /// <summary>
-        /// 找当前关卡。按可靠性从高到低试：
-        ///   1) scnGame / scnEditor 组件上的 levelPath（游玩时和编辑器打开谱面后都有值）
-        ///   2) scnEditor.levelToOpenOnLoad（编辑器里刚打开还没进时）
-        ///   3) get_levelData().get_songFilename() -> 拿音频名去工坊目录里搜是哪张谱
-        ///   4) scrConductor.song.clip.name -> 同上（只有 scnGame 有 scrConductor）
-        /// 编辑器场景里没有 scrConductor，所以第 3 条是编辑器的主要通路。
-        /// </summary>
+        // scnEditor 的 levelData 和 customLevel 与 scnGame 的字段布局不同。
         static LevelInfo LocateLevel()
         {
             string how = "", dir = null, title = "", songFile = null;
 
             try
             {
-                Component c = FindAnyOf("scnGame", "scnEditor");
-                if (c != null)
+                Component c = lastScene == "scnEditor"
+                    ? GetStaticMember(FindType("scnEditor"), "instance") as Component : null;
+                if (c == null) c = FindAnyOf(lastScene);
+                if (c == null || ToBool(GetInstanceMember(c, "isLoading"))) return null;
+                levelComponent = c;
+                dir = CurrentPath(c);
+                var data = ChartData(c);
+                if (lastScene == "scnEditor" && data == null) return null;
+                if (data != null)
                 {
-                    dir = GetFieldString(c, "levelPath");
-                    if (string.IsNullOrEmpty(dir)) dir = GetFieldString(c, "levelToOpenOnLoad");
-
-                    // 谱面内部信息：歌名 + 音频文件名
-                    object data = GetFieldObject(c, "levelData");
-                    if (data == null) data = CallObject(c, "get_levelData");
-                    if (data == null) data = GetFieldObject(c, "customLevel");
-                    if (data != null)
-                    {
-                        title = ChartReader.StripTags(CallString(data, "get_song") ?? "");
-                        songFile = CallString(data, "get_songFilename");
-                    }
-                    if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir)) how = "组件 levelPath";
-                    else dir = null;
+                    title = ChartReader.StripTags(GetInstanceMember(data, "song") as string ?? "");
+                    songFile = GetInstanceMember(data, "songFilename") as string;
                 }
+                if (Directory.Exists(dir) || File.Exists(dir)) how = "组件 levelPath";
+                else dir = null;
+                if (lastScene == "scnEditor" && dir == null && string.IsNullOrWhiteSpace(songFile)) return null;
             }
             catch (Exception e) { Entry.Logger.Error("反射关卡出错: " + e.Message); }
 
@@ -313,9 +289,12 @@ namespace BingChart
             }
             loggedLocateFail = false;
 
-            string chart = FindChart(dir);
+            string chart;
+            try { chart = LevelFiles.Chart(dir); }
+            catch (Exception e) { LastError = e.Message; return null; }
             if (chart == null) return null;
-            string audio = FindAudio(dir) ?? FindAudio2(dir);
+            dir = Path.GetDirectoryName(chart);
+            string audio = songFile;
             if (string.IsNullOrEmpty(title)) title = Path.GetFileName(dir);
             return new LevelInfo { dir = dir, chart = chart, audio = audio, title = title, how = how };
         }
@@ -469,16 +448,6 @@ namespace BingChart
             return null;
         }
 
-        static string GetFieldString(object o, string field)
-        {
-            try
-            {
-                var fi = o.GetType().GetField(field, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                return fi == null ? null : fi.GetValue(o) as string;
-            }
-            catch { return null; }
-        }
-
         static object GetFieldObject(object o, string field)
         {
             try
@@ -489,20 +458,32 @@ namespace BingChart
             catch { return null; }
         }
 
+        static void ReleaseOutput(string dir)
+        {
+            // 仅清理此次转换在临时目录下写出的文件。
+            if (string.IsNullOrEmpty(dir)) return;
+            try
+            {
+                if (!Directory.Exists(dir)) return;
+                foreach (string file in new[] { "ice_only.wav", "ice.wav", "ice.ogg", "report.txt" })
+                    File.Delete(Path.Combine(dir, file));
+                Directory.Delete(dir, false);
+            }
+            catch (Exception e) { QueueLog("[BingChart] 清理临时文件失败 " + e.Message); }
+        }
+
         static void LeaveLevel()
         {
-            StopPlayback();
-            if (!string.IsNullOrEmpty(ConvertDir))
-            {
-                try { if (Directory.Exists(ConvertDir)) Directory.Delete(ConvertDir, true); }
-                catch { }
-            }
+            UnloadTrack();
+            session.Reset();
+            editorHasPlayState = false;
+            density = null;
+            levelComponent = null;
+            CurrentNoteCount = 0;
             CurrentSongKey = ""; CurrentLevelDir = ""; CurrentChartPath = "";
-            CurrentAudioPath = ""; CurrentSongTitle = ""; ConvertDir = "";
-            SongConverted = false;
+            CurrentAudioPath = ""; CurrentSongTitle = "";
             nextBindTry = 0f;
             loggedLocateFail = false;
-            LastReport = "";
         }
 
         // ================= 快捷键 =================
@@ -514,9 +495,14 @@ namespace BingChart
                 || k == KeyCode.LeftCommand || k == KeyCode.RightCommand;
         }
 
+        /// <summary>
+        /// 快捷键是否按下。
+        /// ★支持「单键」：副键留空（None）就只看主键 —— 用户要求「可以一个键也可以组合键」。
+        /// </summary>
         static bool ComboDown(KeyCode main, KeyCode sub)
         {
-            if (main == KeyCode.None || sub == KeyCode.None) return false;
+            if (main == KeyCode.None) return false;
+            if (sub == KeyCode.None) return Input.GetKeyDown(main);      // 单键
             if (Input.GetKeyDown(main) && Input.GetKeyDown(sub)) return true;
             if (IsModifier(main) && Input.GetKey(main) && Input.GetKeyDown(sub)) return true;
             if (IsModifier(sub) && Input.GetKey(sub) && Input.GetKeyDown(main)) return true;
@@ -528,22 +514,21 @@ namespace BingChart
         /// 只处理 scnEditor：正式游玩（scnGame）不受影响。做法是让编辑器进入"正在弹窗"状态，
         /// 它自己的输入逻辑就会跳过。
         /// </summary>
-        static bool editorBlocked;
+        static bool editorBlocked, editorWasBlocked;
         static void BlockEditorKeys(bool block)
         {
-            if (nextBlockCheck > Time.unscaledTime) return;
-            nextBlockCheck = Time.unscaledTime + 0.15f;
+            if (block == editorBlocked || lastScene!="scnEditor") return;
             try
             {
-                if (lastScene != "scnEditor") return;
-                Component ed = FindAnyOf("scnEditor");
+                Component ed = GetStaticMember(FindType("scnEditor"), "instance") as Component;
+                if (ed == null) ed = FindAnyOf("scnEditor");
                 if (ed == null) return;
-                if (block == editorBlocked) return;
                 var fi = ed.GetType().GetField("showingPopup",
                     BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
                 if (fi != null && fi.FieldType == typeof(bool))
                 {
-                    fi.SetValue(ed, block);
+                    if (block) editorWasBlocked = (bool)fi.GetValue(ed);
+                    fi.SetValue(ed, block || editorWasBlocked);
                     editorBlocked = block;
                     Entry.Logger.Log("[BingChart] 编辑器弹窗状态 -> " + block);
                     return;
@@ -554,39 +539,81 @@ namespace BingChart
                 if (fi2 != null)
                 {
                     var go = fi2.GetValue(ed) as GameObject;
-                    if (go != null) { go.SetActive(block); editorBlocked = block; }
+                    if (go != null)
+                    {
+                        if (block) editorWasBlocked = go.activeSelf;
+                        go.SetActive(block || editorWasBlocked);
+                        editorBlocked = block;
+                    }
                 }
             }
             catch { }
         }
 
-        static float nextBlockCheck;
-
         static void HandleHotkey()
         {
-            if (UiSettingsOpen || UiHintOpen) return;
-            if (CaptureMode != 0) return;
-            if (CurrentSongKey.Length == 0) return;
-            if (Converting || SongConverted) return;
+            if (UiSettingsOpen || CaptureMode != 0) return;
             if (ComboDown(ParseKey(cfg.HotkeyMain), ParseKey(cfg.HotkeySub)))
-            {
-                StartConvert();
-                Overlay.Toast("开始转换冰谱…");
-            }
+                UiSettingsOpen = true;
         }
 
+        // 面板可以随时打开，开始转换和挂载需要先暂停。
+        static bool GameIsPlaying()
+        {
+            if (editorHasPlayState) return session.Running;
+            try
+            {
+                Type t = FindType("scrController");
+                if (t == null) return false;
+                object inst = GetStaticMember(t, "_instance");
+                if (inst == null) inst = GetStaticMember(t, "instance");
+                if (inst == null) return false;
+                bool started = ToBool(GetInstanceMember(FindConductor(), "hasSongStarted"));
+                bool paused = ToBool(GetInstanceMember(inst, "paused"));
+                return started && !paused;
+            }
+            catch { return false; }
+        }
+
+        static bool ToBool(object v)
+        {
+            if (v == null) return false;
+            try { return Convert.ToBoolean(v); } catch { return false; }
+        }
+
+        /// <summary>
+        /// 等玩家按一个键来改快捷键。
+        ///
+        /// ★★ 这里必须用 Input 轮询，**不能读 Event.current**：
+        ///   本函数是从 Hook.Update() 调的，而 `Event.current` 只在 OnGUI 里有效 ——
+        ///   在 Update 里它是 null，于是「不管按什么键都绑不上」（用户反馈「换不了快捷键」）。
+        /// </summary>
         static void HandleCapture()
         {
             if (CaptureMode == 0) return;
-            if (Event.current == null || Event.current.type != EventType.KeyDown) return;
-            KeyCode kc = Event.current.keyCode;
-            if (kc == KeyCode.Escape) { CaptureMode = 0; Event.current.Use(); return; }
-            if (kc == KeyCode.None) return;
-            if (CaptureMode == 1) cfg.HotkeyMain = kc.ToString(); else cfg.HotkeySub = kc.ToString();
-            CaptureMode = 0;
-            Event.current.Use();
-            SaveConfig();
-            Overlay.Toast("快捷键 → " + HotkeyText());
+            if (Input.GetKeyDown(KeyCode.Escape)) { CaptureMode = 0; Overlay.CaptureCanceled(); return; }
+            foreach (KeyCode kc in Enum.GetValues(typeof(KeyCode)))
+            {
+                if (kc == KeyCode.None || kc == KeyCode.Escape) continue;
+                if (kc >= KeyCode.Mouse0 && kc <= KeyCode.Mouse6) continue;   // 鼠标键不当快捷键
+                if (!Input.GetKeyDown(kc)) continue;
+
+                // ★用户要求「一个键也可以」：改副键时按下的键和主键相同 → 单键（副键留空）。
+                if (CaptureMode == 1)
+                {
+                    cfg.HotkeyMain = kc.ToString();
+                    if (cfg.HotkeySub == cfg.HotkeyMain) cfg.HotkeySub = "None";
+                }
+                else
+                {
+                    if (kc.ToString() == cfg.HotkeyMain) cfg.HotkeySub = "None";   // 单键
+                    else cfg.HotkeySub = kc.ToString();
+                }
+                CaptureMode = 0;
+                SaveConfig();
+                Overlay.Toast("快捷键 → " + HotkeyText());
+                return;
+            }
         }
 
         static void HandleActions()
@@ -596,10 +623,29 @@ namespace BingChart
             switch (a)
             {
                 case "切换音色": CycleIce(); break;
+                case "开始转换": if (!GameIsPlaying()) StartConvert(); break;
+                case "取消转换": CancelConversion(); break;
+                case "卸载冰音":
+                    if (SongConverted && !Converting)
+                    {
+                        UnloadTrack();
+                        Overlay.Toast("冰音已卸载，已恢复原曲");
+                    }
+                    break;
+                case "加载冰音": if (SongConverted && !GameIsPlaying() && cfg.Enabled) AttachIce(); break;
+                case "试听五音": PreviewIce(true); break;
+                case "复制诊断": GUIUtility.systemCopyBuffer = DiagText(); Overlay.Toast("已复制诊断"); break;
+                case "切换语言": ApplyLanguage(); break;
+                case "取消改键": CaptureMode = 0; break;
+                case "仅主键": CaptureMode = 0; cfg.HotkeySub = "None"; break;
+                case "重置混音": ResetSection("mix"); break;
+                case "重置按键": ResetSection("keys"); break;
                 case "试听冰音": case "试听": PreviewIce(); break;
+                case "试听（当前效果）": PreviewIce(); break;
+                case "重置音色效果": cfg.IceEffect = 0; cfg.IceFromOriginal = false; SaveConfig();
+                    Overlay.Toast("音色效果已重置（原声 / 不用 1:1）"); break;
                 case "试播冰音层": PreviewSolo(); break;
-                case "重新打开首次提示": ResetHint(); break;
-                case "加 QQ 群": OpenUrl(QqGroupUrl); break;
+                case "复制群号": CopyQqGroup(); break;
                 case "全部恢复默认": ResetAll(); break;
                 case "重置基础": ResetSection("basic"); break;
                 case "重置音高": ResetSection("pitch"); break;
@@ -610,7 +656,7 @@ namespace BingChart
                 case "重置界面": ResetSection("ui"); break;
                 case "改主键": CaptureMode = 1; break;
                 case "改副键": CaptureMode = 2; break;
-                case "清除 %temp% 缓存": ClearTemp(); break;
+                case "清除转换缓存": ClearTemp(); break;
                 case "打开产物目录": OpenTempDir(); break;
             }
             SaveConfig();
@@ -689,52 +735,28 @@ namespace BingChart
 
         public static void StartConvert()
         {
-            if (Converting || SongConverted) return;
+            if (Converting) return;
             if (string.IsNullOrEmpty(CurrentChartPath)) { LastError = "当前关卡没有可用谱面"; return; }
             if (!cfg.Enabled) { LastError = "冰谱功能已关闭（基础设置里可打开）"; return; }
 
-            string chart = CurrentChartPath, audio = CurrentAudioPath, outDir = ConvertDir;
+            string chart = CurrentChartPath, audio = CurrentAudioPath;
+            string outDir = Path.Combine(Path.GetTempPath(), "BingChart", SafeName(CurrentSongKey) + "_" + Guid.NewGuid().ToString("N"));
             string ice = Path.Combine(ModPath, "audio", cfg.IceFile);
             string ffmpeg = Ffmpeg.FindExe(GuessGameDir());
-            if (!string.IsNullOrEmpty(audio) && ffmpeg == null)
-            { LastError = "找不到游戏目录下的 ffmpeg.exe"; return; }
+            if (ffmpeg == null)  // 只按轨道转换也需要编码 OGG
+            { LastError = "找不到 ffmpeg.exe，请检查游戏目录、TUFPlay 或 PATH"; return; }
             if (!File.Exists(ice)) { LastError = "找不到冰音: " + ice; return; }
 
-            var opt = new IceOptions
-            {
-                Volume = cfg.Volume,
-                PressSemitone2 = cfg.PressSemitone2,
-                PressSemitone3 = cfg.PressSemitone3,
-                PressSemitone4 = cfg.PressSemitone4,
-                UseAudioPitchInConstant = cfg.UseConstantSegmentPitch,
-                ConstantAudioWeight = cfg.ConstantAudioWeight,
-                ConstantMaxShift = cfg.ConstantMaxShift,
-                DurationTailSec = cfg.TailSeconds,
-                ChartOnlyFallback = cfg.ChartOnlyFallback,
-                MultiTapUseAudio = cfg.MultiTapUseAudio,
-                MultiTapGapMs = cfg.MultiTapGapMs,
-                MultiTapMaxCluster = cfg.MultiTapMaxCluster,
-                OnsetSensitivity = cfg.OnsetSensitivity,
-                KeepOriginal = cfg.MixOverlay,
-                OriginalVolume = cfg.OriginalVolume,
-                IceVolume = cfg.IceVolume,
-                IceLengthMs = cfg.IceLengthMs,
-                DensityCompensation = cfg.DensityCompensation,
-                ExtraOffsetSec = cfg.ExtraOffsetMs / 1000.0,
-                PitchRelativeToOpening = cfg.PitchRelative,
-                PitchCompress = cfg.PitchCompress,
-                PitchMaxSemitone = cfg.PitchMaxSemitone,
-                PitchLowHz = cfg.PitchLowHz,
-                PitchHighHz = cfg.PitchHighHz,
-                OpeningSeconds = cfg.OpeningPercent / 100.0,
-                Progress = (step, p) => { ConvertStep = step; ConvertProgress01 = p; }
-            };
-
+            var opt = cfg.ToOptions();
+            var job = new Conversion { Directory = outDir, Settings = cfg.Snapshot() };
+            activeConversion = job;
+            opt.Canceled = () => job.Discard;
+            opt.Progress = (step, p) => { job.Step = step; job.Progress = p; };
             Converting = true;
             ConvertStep = "1/4 解析谱面…";
             ConvertProgress = "解析谱面…";
             ConvertProgress01 = 0.05f;
-            LastError = ""; LastReport = "";
+            LastError = "";
             errorDismissed = false;
             var sw = Stopwatch.StartNew();
             QueueLog("[BingChart] 开始转换 谱面=" + chart + " 音频=" + (string.IsNullOrEmpty(audio) ? "无" : audio)
@@ -753,7 +775,7 @@ namespace BingChart
                 try
                 {
                     var pc = ChartReader.Load(chart);
-                    if (pc == null) { LastError = "谱面解析失败（格式不支持）"; return; }
+                    if (pc == null) { job.Error = "谱面解析失败（格式不支持）"; return; }
 
                     // ★ 时间轴：优先用游戏自己算好的逐砖时刻（entryTime）
                     double shift = 0; string tlDetail = "";
@@ -764,40 +786,78 @@ namespace BingChart
                         opt.PitchTimeShiftSec = shift;
                         opt.SkipAudioCalibration = true;   // 时刻已经是绝对的，别再按音频重标定
                         opt.MultitapFromGame = true;       // 押数也用游戏的 tapsNeeded，别再跑毫秒启发式
+                        opt.PitchShiftFromOnsets = true;   // 测音高的取样偏移直接拿音频起始点现标，不依赖离线时间轴
                         QueueLog("[BingChart] 时间轴=游戏自带 entryTime ✓  音高取样偏移="
                             + (shift * 1000).ToString("+0;-0;0") + "ms  " + tlDetail);
-                        ConvertStep = "2/4 已取到游戏自带时刻表…";
+                        job.Step = "2/4 已取到游戏自带时刻表…";
                     }
                     else
                     {
                         opt.TimelineLabel = "离线解析（游戏时刻表不可用：" + tlFail + "）";
-                        opt.PitchTimeShiftSec = 0;
-                        opt.SkipAudioCalibration = false;
+                        bool anchored = GameTimelineKit.UseChartClock(pc);
+                        opt.PitchTimeShiftSec = pc.GameAudioOrigin ?? 0;
+                        opt.SkipAudioCalibration = anchored;
                         opt.MultitapFromGame = false;
+                        opt.PitchShiftFromOnsets = anchored;
                         QueueLog("[BingChart] ⚠ 时间轴退回离线解析。原因：" + tlFail);
                     }
 
-                    var r = IceChartBuilder.Build(pc, audio, ice, ffmpeg, outDir, opt);
-                    if (!r.Ok) { LastError = r.Error; return; }
-                    LastReport = r.Chart.Report;
-                    ConvertProgress01 = 1f;
-                    SongConverted = true;
+                    if (job.Discard) return;
+                    var result = IceChartBuilder.Build(pc, audio, ice, ffmpeg, outDir, opt);
+                    if (!result.Ok) job.Error = result.Error;
+                    else
+                    {
+                        job.Report = result.Chart.Report;
+                        job.AudioOrigin = result.Chart.AudioOrigin;
+                        job.Source = tlFail == null ? "游戏时刻表" : "离线解析";
+                        int count = result.Chart.Notes.FindAll(n => n.AudioHz > 0).Count;
+                        if (result.Chart.RefHz > 0)
+                            job.Pitch = result.Chart.RefHz.ToString("0.0") + " Hz   /   "
+                                + (count * 100.0 / result.Chart.Notes.Count).ToString("0.0") + "%";
+                    }
                 }
-                catch (Exception e) { LastError = e.GetType().Name + ": " + e.Message; }
+                catch (Exception e) { job.Error = e.GetType().Name + ": " + e.Message; }
                 finally
                 {
-                    Converting = false;
-                    ConvertProgress = "完成，用时 " + sw.Elapsed.TotalSeconds.ToString("0.0") + "s";
-                    if (LastError.Length == 0)
-                    {
-                        ConvertStep = "转换完成";
-                        QueueLog("[BingChart] 转换完成 用时 " + sw.Elapsed.TotalSeconds.ToString("0.0") + "s："
-                            + ConvertProgress + " ｜" + LastReport);
-                    }
-                    else QueueLog("[BingChart] 转换失败：" + LastError);
-                    pendingAttach = true;
+                    job.Elapsed = sw.Elapsed.TotalSeconds.ToString("0.0") + "s";
+                    job.Done = true;
+                    if (job.Discard) ReleaseOutput(outDir);
                 }
             });
+        }
+
+        static void PollConversion()
+        {
+            var job = activeConversion;
+            if (job == null) return;
+            if (!job.Done)
+            {
+                ConvertStep = job.Step;
+                ConvertProgress01 = job.Progress;
+                return;
+            }
+            activeConversion = null;
+            Converting = false;
+            LastError = job.Error;
+            if (LastError.Length != 0)
+            {
+                ReleaseOutput(job.Directory);
+                QueueLog("[BingChart] 转换失败：" + LastError);
+                return;
+            }
+            ReleaseOutput(ConvertDir);
+            ConvertDir = job.Directory;
+            convertedOrigin = job.AudioOrigin;
+            LastReport = job.Report;
+            lastTrack = job.Settings;
+            lastPitch = job.Pitch;
+            lastSource = job.Source;
+            SongConverted = true;
+            ConvertProgress01 = 1f;
+            ConvertStep = "转换完成";
+            ConvertProgress = "完成，用时 " + job.Elapsed;
+            QueueLog("[BingChart] 转换完成 用时 " + job.Elapsed + " ｜" + LastReport);
+            RunPendingAttach();
         }
 
         // 后台线程不直接调 UMM 的 Logger（怕不是线程安全的），先存下来由主线程发出去
@@ -825,9 +885,10 @@ namespace BingChart
         internal static void RunPendingAttach()
         {
             if (!SongConverted) return;
-            if (!cfg.AutoSwitch)
+            pendingManualAttach = !cfg.AutoSwitch;
+            if (pendingManualAttach)
             {
-                Overlay.Toast("冰谱已就绪（未自动切换）");
+                Overlay.Toast("冰谱已就绪，请点击加载冰音");
                 return;
             }
             AttachIce();
@@ -853,16 +914,13 @@ namespace BingChart
         static float lastGameAdvanceAt;         // 游戏播放进度最后一次变化的时刻
         static float lastDriftLog;              // 上次写同步日志的时刻
         static float lastClockDiag;             // 上次写「三个时钟对照」的时刻
-        static bool wasMuted;                   // 上一帧是否把游戏音乐静音了
         static float gameSongVolume = 1f;       // 挂载时记住的游戏音乐音量
         static int posUnit;                     // 播放头单位：0=未知 1=秒 2=毫秒
 
         static void AttachIce()
         {
             StopPlayback();
-            string solo = Path.Combine(ConvertDir, "ice_only.wav");
-            string mixed = Path.Combine(ConvertDir, "ice.wav");
-            string use = File.Exists(solo) ? solo : mixed;
+            string use = Path.Combine(ConvertDir, "ice_only.wav");
             if (!File.Exists(use)) { LastError = "找不到转换产物"; return; }
             try
             {
@@ -872,83 +930,102 @@ namespace BingChart
                 // ★ lengthSamples 是「每声道」的采样数。Wav.ReadPcm 返回的是交错数组（frames*ch），
                 //   直接拿 data.Length 当长度会按声道数放大（立体声就长一倍，后半段变静音）。
                 IceSoloClip = AudioClip.Create("bingchart_ice", frames, ch, rate, false);
-                IceSoloClip.SetData(data, 0);
+                if (!IceSoloClip.SetData(data, 0)) throw new IOException("无法写入冰音");
+                pendingManualAttach = false;
 
                 var go = new GameObject("BingChart_Ice");
-                UnityEngine.Object.DontDestroyOnLoad(go);
                 IceSource = go.AddComponent<AudioSource>();
                 IceSource.playOnAwake = false;
                 IceSource.loop = false;
                 IceSource.spatialBlend = 0f;
-                IceSource.volume = cfg.IceVolume;
+                IceSource.volume = IceSynth.LiveVolume(cfg.IceVolume);
                 IceSource.ignoreListenerPause = true;
                 IceSource.clip = IceSoloClip;
+                musicAlign.AudioOrigin = convertedOrigin;
 
-                GameSong = FindGameSong();
-                if (GameSong != null)
-                {
-                    gameSongVolume = GameSong.volume;
-                    if (!cfg.MixOverlay)
-                    {
-                        // 替换模式：把游戏音乐静音（但仍然在播，用来提供播放头）
-                        GameSong.volume = 0f;
-                        wasMuted = true;
-                    }
-                    else wasMuted = false;
-                }
+                if (!editorHasPlayState || session.Running) UpdateOriginalVolume();
                 lastGamePos = -1;
                 lastGameAdvanceAt = Time.unscaledTime;
+                musicAlign.Reset();          // 重新对表：偏移要按这一局现测
                 Overlay.Toast(cfg.MixOverlay ? "冰音已就绪（叠加在原曲上）" : "冰音已就绪（原曲已静音）");
                 Entry.Logger.Log("[BingChart] 冰音层已挂载: " + Path.GetFileName(use)
                     + " 时长 " + IceSoloClip.length.ToString("0.0") + "s  叠加=" + cfg.MixOverlay
                     + "  播放头来源=" + songPosHow);
             }
-            catch (Exception e) { LastError = "挂载冰音失败: " + e.Message; }
+            catch (Exception e) { StopPlayback(); LastError = "挂载冰音失败: " + e.Message; }
+        }
+
+        static void EndPlaytest()
+        {
+            if (IceSource != null) IceSource.Stop();
+            RestoreOriginalVolume();
+            StopAllPreviews();
+            lastPos = -1f;
+            lastGamePos = -1;
+            lastGameAdvanceAt = Time.unscaledTime;
+            lastDriftMs = 0;
+            diagFrames = 0;
+            posUnit = 0;
+            musicAlign.Reset();
         }
 
         static void StopPlayback()
         {
+            EndPlaytest();
             if (IceSource != null)
             {
-                try { IceSource.Stop(); UnityEngine.Object.Destroy(IceSource.gameObject); } catch { }
+                UnityEngine.Object.Destroy(IceSource.gameObject);
                 IceSource = null;
             }
-            if (GameSong != null)
-            {
-                if (wasMuted) { try { GameSong.volume = gameSongVolume; } catch { } }  // 恢复游戏音量
-                GameSong = null;
-            }
-            IceSoloClip = null;
-            lastPos = -1f;
-            diagFrames = 0;
-            wasMuted = false;
-            lastGamePos = -1;
-            posUnit = 0;
+            ReleaseClip(ref IceSoloClip);
+            musicAlign.AudioOrigin = 0;
         }
 
-        /// <summary>每帧：把我们的播放位置掰到游戏自己的播放进度上。</summary>
+        static void ReleaseClip(ref AudioClip clip)
+        {
+            if (clip != null) UnityEngine.Object.Destroy(clip);
+            clip = null;
+        }
+
+        static void RestoreOriginalVolume()
+        {
+            if (GameSong != null) GameSong.volume = gameSongVolume;
+            GameSong = null;
+        }
+
+        static void UpdateOriginalVolume()
+        {
+            if (GameSong != null && GameSong.clip == null) RestoreOriginalVolume();
+            if (GameSong == null)
+            {
+                GameSong = FindGameSong();
+                if (GameSong == null) return;
+                gameSongVolume = GameSong.volume;
+            }
+            float want = cfg.MixOverlay ? Mathf.Clamp01(gameSongVolume * cfg.OriginalVolume) : 0f;
+            if (Mathf.Abs(GameSong.volume - want) > 0.001f) GameSong.volume = want;
+        }
+
         static void SyncPlayback()
         {
+            if (SoloPreviewSource != null) SoloPreviewSource.volume = IceSynth.LiveVolume(cfg.IceVolume);
             if (IceSource == null || IceSoloClip == null) return;
-            if (!cfg.Enabled) { if (IceSource.isPlaying) IceSource.Pause(); return; }
-            if (GameSong == null) GameSong = FindGameSong();
-
-            // 叠加模式：游戏音乐原样播；替换模式：把游戏音乐静音（但让它继续播，用它的播放头当基准）
-            if (GameSong != null && !cfg.MixOverlay)
+            if (!cfg.Enabled || (editorHasPlayState && !session.Running))
             {
-                if (GameSong.volume > 0.001f) GameSong.volume = 0f;
-                wasMuted = true;
+                if (IceSource.isPlaying) IceSource.Pause();
+                RestoreOriginalVolume();
+                return;
             }
-            else if (GameSong != null && cfg.MixOverlay && wasMuted)
-            {
-                GameSong.volume = gameSongVolume;      // 从替换切回叠加，恢复音量
-                wasMuted = false;
-            }
+            UpdateOriginalVolume();
 
             double raw;
-            double pos = GameSongPos(out raw);
+            double clock = GameSongPos(out raw);        // 判定时钟 songposition_minusi（秒）
             float now = Time.unscaledTime;
             double songTime = (GameSong != null) ? GameSong.time : -1.0;
+
+            // 对齐器在比较两个播放头之前先扣掉谱面时间原点差。
+            musicAlign.Update(songTime, clock, now);
+            double pos = musicAlign.Apply(clock);
 
             // ---- 诊断：进关卡后头 300 帧每帧打一条，之后每秒一条 ----
             //   ★ 之前就是「默默什么都不做」，外面完全看不见哪里断了。现在每一帧都有数可查。
@@ -960,6 +1037,9 @@ namespace BingChart
                   .Append(" 原始=").Append(raw.ToString("0.###"))
                   .Append(" 选用=").Append(pos.ToString("0.###")).Append("s")
                   .Append(" song.time=").Append(songTime.ToString("0.###"))
+                  .Append(" 对齐=").Append(musicAlign.Ready
+                          ? (musicAlign.Offset * 1000.0).ToString("+0;-0;0") + "ms"
+                          : "未测到")
                   .Append(" 冰音=").Append(IceSource.time.ToString("0.###"))
                   .Append(" 在播=").Append(IceSource.isPlaying)
                   .Append(" 重定位=").Append(syncJumps);
@@ -972,17 +1052,16 @@ namespace BingChart
                 if (Entry != null) Entry.Logger.Log(sb.ToString());
             }
 
+            pos -= cfg.PlaybackOffsetMs / 1000.0;
             if (pos < 0) { if (IceSource.isPlaying) IceSource.Pause(); return; }
-
-            pos -= cfg.PlaybackOffsetMs / 1000.0;      // 播放微调
-            IceSource.volume = cfg.IceVolume;
+            IceSource.volume = IceSynth.LiveVolume(cfg.IceVolume);
 
             // ---- 游戏音乐还没真正开始播 → 冰音也别出声 ----
             //   用户反馈：「转换完就自己开始播了」。那是因为编辑器静止时那个时钟也在慢慢走
             //   （它很可能是拿全局 dspTime 算出来的），所以必须等音乐真的动了才放。
             //   判据用 song.time（音频源自己的播放头），没找到音频源就放行（fail-open，宁可出声也别哑）。
-            bool songStarted = (GameSong == null) || (GameSong.clip == null) || GameSong.time > 0.001f;
-            if (!songStarted)
+            // 暂停在歌曲中间时 time 仍大于零，不能靠判定时钟停滞半秒后才静音。
+            if (GameSong != null && GameSong.clip != null && (!GameSong.isPlaying || GameSong.time <= 0.001f))
             {
                 if (IceSource.isPlaying) IceSource.Pause();
                 return;
@@ -1001,11 +1080,12 @@ namespace BingChart
             if (pos < lastGamePos - 0.25)
             {
                 restarts++;
+                musicAlign.Reset();      // 重开一局：偏移要重新现测（上一局的校准值不能带过来）
+                pos = clock - cfg.PlaybackOffsetMs / 1000.0;
                 lastGamePos = pos;
                 lastGameAdvanceAt = now;
                 if (IceSource.isPlaying) { IceSource.Stop(); }   // 回退时分位全错，直接停掉等重新对表
                 lastPos = (float)pos;
-                if (!hintAcknowledged && !HintNeverAgain && cfg.ShowHintOnFail) UiHintOpen = true;
                 return;
             }
             if (pos > lastGamePos + 1e-6) { lastGamePos = pos; lastGameAdvanceAt = now; }
@@ -1078,7 +1158,7 @@ namespace BingChart
                 }
                 if (v == null)
                 {
-                    if (GameSong != null) { songPosHow = "兜底 song.time"; raw = GameSong.time; return GameSong.time; }
+                    if (GameSong != null) { songPosHow = "兜底 song.time"; raw = GameSong.time; return raw - musicAlign.AudioOrigin; }
                     songPosHow = "读不到播放头"; songPosMiss++;
                     return -1;
                 }
@@ -1142,6 +1222,7 @@ namespace BingChart
 
         static object GetStaticMember(Type t, string name)
         {
+            if (t == null) return null;
             try
             {
                 var fi = t.GetField(name, BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
@@ -1196,10 +1277,51 @@ namespace BingChart
         }
 
         // ================= 试听 / 音色 =================
-        public static void PreviewIce()
+        /// <summary>
+        /// 把两个「试听」音源都停掉并销毁。
+        ///
+        /// ★为什么必须有这个：`SoloPreviewSource` 建的时候用了 DontDestroyOnLoad，
+        ///   但以前**没有任何地方停它** —— 点一次「试播冰音层」就会一直放，
+        ///   退出关卡也还在响（用户反馈：「在谱子页面点开设置突然就开始播放只有冰的音乐，
+        ///   退出谱子声音还在」）。现在离开关卡 / 关掉设置页都会走这里。
+        /// </summary>
+        public static void StopAllPreviews()
+        {
+            try { if (PreviewSource != null) { PreviewSource.Stop(); UnityEngine.Object.Destroy(PreviewSource.gameObject); } }
+            catch { }
+            PreviewSource = null;
+            ReleaseClip(ref PreviewClip);
+            try { if (SoloPreviewSource != null) { SoloPreviewSource.Stop(); UnityEngine.Object.Destroy(SoloPreviewSource.gameObject); } }
+            catch { }
+            SoloPreviewSource = null;
+            ReleaseClip(ref SoloPreviewClip);
+        }
+
+        public static void PreviewIce(bool melody = false)
         {
             try
             {
+                // ★每次点都从头播。
+                //   之前做成「再点一下就是停」，结果**连点就变成 播/停/播/停**，
+                //   用户反馈「连续点击试听不会连续播放」。短样本不需要停，
+                //   长的那层（试播冰音层）才需要。
+                float[] data; int rate, ch, frames;
+                rate = Wav.ReadPcm(File.ReadAllBytes(Path.Combine(ModPath, "audio", cfg.IceFile)),
+                                  out data, out ch, out frames);
+                if (rate <= 0 || frames <= 0) { LastError = "冰音读不出来"; return; }
+
+                // ★把当前音色效果套上去：试听听到的就是实际会用的音色
+                //   ★★ 用户要求「冰音退回不变音的版本」→ 统一由 IceSynth.FxEnabled 关掉
+                int fx = IceSynth.FxEnabled
+                       ? Mathf.Clamp(cfg.IceEffect, 0, IceSynth.EffectNames.Length - 1) : 0;
+                if (fx > 0) data = IceSynth.ApplyEffect(data, rate, fx);
+
+                if (melody)
+                {
+                    data = UI.TuningDemo.Render(data, rate, ch, cfg);
+                    frames = data.Length; ch = 1; rate = Dsp.Rate;
+                }
+                if (SoloPreviewSource != null) SoloPreviewSource.Stop();
                 if (PreviewSource == null)
                 {
                     var go = new GameObject("BingChart_Preview");
@@ -1209,21 +1331,21 @@ namespace BingChart
                     PreviewSource.spatialBlend = 0f;
                     PreviewSource.ignoreListenerPause = true;
                 }
-                if (PreviewClip == null)
-                {
-                    float[] data; int rate, ch, frames;
-                    rate = Wav.ReadPcm(File.ReadAllBytes(Path.Combine(ModPath, "audio", cfg.IceFile)),
-                                      out data, out ch, out frames);
-                    if (rate <= 0 || frames <= 0) { LastError = "冰音读不出来"; return; }
-                    PreviewClip = AudioClip.Create("bingpreview", frames, ch, rate, false);
-                    PreviewClip.SetData(data, 0);
-                }
+                // ★变调类效果（女声/男声/花栗鼠/怪兽）**只改音高比例、不改波形**，
+                //   所以光靠 ApplyEffect 是听不出区别的（用户反馈「男声/怪兽/花栗鼠都没效果」）。
+                //   试听这里用「按比例改采样率」的办法把音高搬上去 —— 采样率高 r 倍就高 r 倍音。
+                int playRate = Mathf.Clamp((int)Math.Round(rate * IceSynth.EffectPitchRatio(fx)), 4000, 192000);
+                ReleaseClip(ref PreviewClip);
+                PreviewClip = AudioClip.Create("bingpreview", frames, ch, playRate, false);
+                PreviewClip.SetData(data, 0);
                 PreviewSource.clip = PreviewClip;
-                PreviewSource.volume = cfg.Volume;
-                PreviewSource.time = 0;
+                PreviewSource.volume = Mathf.Clamp01(cfg.Volume * cfg.IceVolume);
+                PreviewSource.Stop();
+                PreviewSource.time = 0f;
                 PreviewSource.Play();
+                Overlay.Toast(melody ? "试听五音" : cfg.IceFile, 1.2f);
             }
-            catch (Exception e) { Entry.Logger.Error("试听失败: " + e.Message); }
+            catch (Exception e) { LastError = "试听失败: " + e.Message; }
         }
 
         /// <summary>
@@ -1235,10 +1357,16 @@ namespace BingChart
         {
             try
             {
-                string solo = Path.Combine(ConvertDir, "ice_only.wav");
-                string mixed = Path.Combine(ConvertDir, "ice.wav");
-                string use = File.Exists(solo) ? solo : mixed;
-                if (!File.Exists(use)) { LastError = "还没有转换产物，先在关卡里按一次转换快捷键"; return; }
+                // ★再点一下 = 停。以前这里没有停的路子，点了就一直放（用户踩过）。
+                if (SoloPreviewSource != null && SoloPreviewSource.isPlaying)
+                {
+                    SoloPreviewSource.Stop();
+                    Overlay.Toast("试播已停止");
+                    return;
+                }
+                if (PreviewSource != null) PreviewSource.Stop();
+                string use = Path.Combine(ConvertDir, "ice_only.wav");
+                if (!SongConverted || !File.Exists(use)) { LastError = "请先在设置中点击开始转换"; return; }
                 float[] data; int rate, ch, frames;
                 rate = Wav.ReadPcm(File.ReadAllBytes(use), out data, out ch, out frames);
                 if (rate <= 0 || frames <= 0) { LastError = "冰音层读不出来"; return; }
@@ -1252,6 +1380,7 @@ namespace BingChart
                     SoloPreviewSource.spatialBlend = 0f;
                     SoloPreviewSource.ignoreListenerPause = true;
                 }
+                ReleaseClip(ref SoloPreviewClip);
                 SoloPreviewClip = AudioClip.Create("bingchart_solo", frames, ch, rate, false);
                 SoloPreviewClip.SetData(data, 0);
 
@@ -1262,7 +1391,7 @@ namespace BingChart
 
                 SoloPreviewSource.Stop();
                 SoloPreviewSource.clip = SoloPreviewClip;
-                SoloPreviewSource.volume = cfg.IceVolume;
+                SoloPreviewSource.volume = IceSynth.LiveVolume(cfg.IceVolume);
                 SoloPreviewSource.time = 0f;
                 SoloPreviewSource.Play();
 
@@ -1283,10 +1412,9 @@ namespace BingChart
                 var list = new List<string>();
                 foreach (string f in Directory.GetFiles(dir, "*.wav")) list.Add(Path.GetFileName(f));
                 list.Sort(StringComparer.OrdinalIgnoreCase);
-                if (list.Count == 0) return;
+                if (list.Count < 2) { Overlay.Toast("将更多 WAV 放入 audio 目录"); return; }
                 int i = list.IndexOf(cfg.IceFile);
                 cfg.IceFile = list[(i + 1) % list.Count];
-                PreviewClip = null;
                 Overlay.Toast("音色 → " + cfg.IceFile);
             }
             catch { }
@@ -1311,10 +1439,17 @@ namespace BingChart
             }
         }
 
-        public static string HotkeyText() { return KeyName(cfg.HotkeyMain) + " + " + KeyName(cfg.HotkeySub); }
+        /// <summary>快捷键显示。副键为空时就是单键（用户要求「一个键也可以」）。</summary>
+        public static string HotkeyText()
+        {
+            if (string.IsNullOrEmpty(cfg.HotkeySub) || cfg.HotkeySub == "None") return KeyName(cfg.HotkeyMain);
+            return KeyName(cfg.HotkeyMain) + " + " + KeyName(cfg.HotkeySub);
+        }
 
         static string KeyName(string k)
         {
+            if (string.IsNullOrEmpty(k) || k == "None") return "—";
+            if (Loc.Lang != 0) return k.Replace("LeftControl","L Ctrl").Replace("RightControl","R Ctrl");
             switch (k)
             {
                 case "LeftControl": return "左Ctrl";
@@ -1329,31 +1464,14 @@ namespace BingChart
             }
         }
 
-        public static void AcknowledgeHint()
-        {
-            // 只关掉「本次启动」的提示，不写盘。想永久关闭要勾「不再提醒」。
-            hintAcknowledged = true;
-        }
+        // ★AcknowledgeHint() / ResetHint() 随首次提示一起删除。
 
-        /// <summary>把首次提示恢复成「还没看过」的状态（设置页的按钮用）。</summary>
-        public static void ResetHint()
-        {
-            hintAcknowledged = false;
-            HintNeverAgain = false;
-            SaveConfig();
-            UiHintOpen = true;
-            Overlay.Toast("首次提示已重新打开");
-        }
-
-        /// <summary>全部重置成出厂默认（保留语言和「不再提醒」这种界面偏好）。</summary>
+        /// <summary>全部重置成出厂默认（保留语言这种界面偏好）。</summary>
         public static void ResetAll()
         {
             int lang = cfg.LangIndex;
-            bool never = HintNeverAgain;
             cfg = new Config();
             cfg.LangIndex = lang;
-            HintNeverAgain = never;
-            hintAcknowledged = false;
             SaveConfig();
             Overlay.Toast("已全部恢复默认设置");
             if (Entry != null) Entry.Logger.Log("[BingChart] 全部设置已重置为默认");
@@ -1365,19 +1483,30 @@ namespace BingChart
             var d = new Config();
             switch (section)
             {
+                case "mix":
+                    cfg.MixOverlay = d.MixOverlay; cfg.IceVolume = d.IceVolume;
+                    cfg.OriginalVolume = d.OriginalVolume;
+                    break;
+                case "keys":
+                    cfg.HotkeyMain = d.HotkeyMain; cfg.HotkeySub = d.HotkeySub;
+                    cfg.AutoSwitch = d.AutoSwitch; CaptureMode = 0;
+                    break;
                 case "basic":
                     cfg.Enabled = d.Enabled; cfg.Volume = d.Volume;
                     cfg.MixOverlay = d.MixOverlay; cfg.OriginalVolume = d.OriginalVolume;
                     cfg.IceVolume = d.IceVolume; cfg.IceFile = d.IceFile;
-                    cfg.AutoSwitch = d.AutoSwitch; cfg.ShowHintOnFail = d.ShowHintOnFail;
+                    cfg.AutoSwitch = d.AutoSwitch;
                     cfg.HotkeyMain = d.HotkeyMain; cfg.HotkeySub = d.HotkeySub;
                     break;
                 case "pitch":
+                    cfg.ConcertPitch = d.ConcertPitch;
+                    cfg.ReferenceTuning = d.ReferenceTuning;
                     cfg.PitchRelative = d.PitchRelative; cfg.PitchCompress = d.PitchCompress;
                     cfg.PitchMaxSemitone = d.PitchMaxSemitone; cfg.PitchLowHz = d.PitchLowHz;
                     cfg.PitchHighHz = d.PitchHighHz; cfg.OpeningPercent = d.OpeningPercent;
                     break;
                 case "multi":
+                    cfg.ClusterMode = d.ClusterMode; cfg.PressPitch = d.PressPitch;
                     cfg.PressSemitone2 = d.PressSemitone2; cfg.PressSemitone3 = d.PressSemitone3;
                     cfg.PressSemitone4 = d.PressSemitone4; cfg.MultiTapUseAudio = d.MultiTapUseAudio;
                     cfg.MultiTapGapMs = d.MultiTapGapMs; cfg.MultiTapMaxCluster = d.MultiTapMaxCluster;
@@ -1393,18 +1522,11 @@ namespace BingChart
                     cfg.OnsetSensitivity = d.OnsetSensitivity;
                     break;
                 case "ui":
-                    cfg.LangIndex = d.LangIndex;
+                    cfg.LangIndex = Loc.Lang = d.LangIndex; cfg.Snow = d.Snow;
                     break;
             }
             SaveConfig();
             Overlay.Toast("这一组已恢复默认");
-        }
-
-        public static string HintStateText()
-        {
-            if (HintNeverAgain) return "已勾选「不再提醒」，不会再出现";
-            if (hintAcknowledged) return "本次已看过（下次启动游戏还会提示）";
-            return "还没看过（下次进关卡就会提示）";
         }
 
         public static string DiagText()
@@ -1423,12 +1545,18 @@ namespace BingChart
                 sb.Append(Loc.T("产物 ")).Append(ConvertDir).Append('\n');
             }
             sb.Append(Loc.T("状态 "))
-              .Append(Loc.T(Converting ? "转换中" : (SongConverted ? "冰谱播放中" : "未转换")))
+              .Append(Loc.T(Converting ? "转换中" : pendingManualAttach ? "冰谱已就绪，请点击加载冰音" :
+                    (IceSource != null && cfg.Enabled ? "冰谱播放中" : "未转换")))
               .Append(Loc.T("失败重进 ")).Append(restarts).Append(Loc.T("　重定位 "))
               .Append(syncJumps).Append('\n');
             sb.Append(Loc.T("播放头 ")).Append(Loc.T(songPosHow))
               .Append(songPosMiss > 0 ? (Loc.T("（读不到 ") + songPosMiss + Loc.T(" 次）")) : Loc.T("（正常）"))
-              .Append(Loc.T("　偏差 ")).Append(lastDriftMs.ToString("+0;-0;0")).Append("ms");
+              .Append(Loc.T("　偏差 ")).Append(lastDriftMs.ToString("+0;-0;0")).Append("ms")
+              // ★冰音实际对齐的是「原曲播放头」，不是判定时钟（两者实测差 ~65ms）
+              .Append(Loc.T("　对齐原曲 "))
+              .Append(musicAlign.Ready
+                      ? (musicAlign.Offset * 1000.0).ToString("+0;-0;0") + "ms"
+                      : Loc.T("未测到"));
             if (!string.IsNullOrEmpty(LastReport)) sb.Append('\n').Append(LastReport);
             if (!string.IsNullOrEmpty(LastError)) sb.Append('\n').Append(Loc.T("错误: ")).Append(Loc.T(LastError));
             return sb.ToString();
@@ -1438,10 +1566,8 @@ namespace BingChart
         {
             try
             {
-                string root = Path.Combine(Path.GetTempPath(), "BingChart");
-                if (Directory.Exists(root)) Directory.Delete(root, true);
-                StopPlayback();
-                SongConverted = false;
+                if (Converting) { Overlay.Toast("转换中"); return; }
+                UnloadTrack();
                 Overlay.Toast("已清除转换缓存");
                 Entry.Logger.Log("[BingChart] 清除 %temp%\\BingChart");
             }
@@ -1454,7 +1580,7 @@ namespace BingChart
             {
                 string root = Path.Combine(Path.GetTempPath(), "BingChart");
                 Directory.CreateDirectory(root);
-                Process.Start("explorer.exe", root);
+                Process.Start("explorer.exe", Directory.Exists(ConvertDir) ? ConvertDir : root);
             }
             catch (Exception e) { LastError = "打不开目录: " + e.Message; }
         }
@@ -1475,113 +1601,7 @@ namespace BingChart
             }
         }
 
-        // ================= UMM 面板：全部自己绘制 =================
-        // UMM 皮肤按钮内边距大 + 面板实际宽度不是固定的（实测能到 1000px 以上），
-        // 所以不能按固定宽度排版，也不能用 GUILayout 的按钮：文字会被切、会被拉得很散。
-        // 做法：先拿到"这一块能用多大"，再在一个限宽的左边栏里逐像素画。
-        const float ContentMaxW = 620f;   // 内容最宽这么多，再宽也不拉伸
-        const float PanelH = 190f;
-
-        static readonly Color CTxt = new Color(0.91f, 0.95f, 0.99f, 1f);
-        static readonly Color CDim = new Color(0.60f, 0.68f, 0.78f, 1f);
-        static readonly Color CAcc = new Color(0.50f, 0.86f, 1.00f, 1f);
-        static readonly Color CBtn = new Color(0.19f, 0.37f, 0.53f, 1f);
-        static readonly Color CBtnHover = new Color(0.26f, 0.50f, 0.69f, 1f);
-        static readonly Color CSegOn = new Color(0.22f, 0.47f, 0.66f, 1f);
-        static readonly Color CSegOff = new Color(0.14f, 0.17f, 0.22f, 1f);
-        static readonly Color CSegHover = new Color(0.20f, 0.26f, 0.34f, 1f);
-
-        public static void OnGUI(UnityModManager.ModEntry mod)
-        {
-            var area = GUILayoutUtility.GetRect(1f, PanelH, GUILayout.ExpandWidth(true));
-            var r = new Rect(area.x, area.y, Mathf.Min(area.width, ContentMaxW), PanelH);
-            DrawPanel(r);
-            SaveConfig();
-        }
-
-        static void DrawPanel(Rect r)
-        {
-            Icons.RoundPanel(r, 10f, new Color(0.105f, 0.135f, 0.185f, 1f), 2f,
-                             new Color(0.40f, 0.72f, 0.92f, 0.35f));
-            float w = r.width, pad = 12f;
-
-            // ---- 第一行：冰方块(52) + 名字(26px) + 版本 ----
-            GUI.color = Color.white;
-            GUI.DrawTexture(new Rect(r.x + pad + 2, r.y + 12, 52, 52), Icons.CubeBig);
-            var stName = new GUIStyle(GUI.skin.label) { fontSize = 26, fontStyle = FontStyle.Bold, alignment = TextAnchor.MiddleLeft };
-            stName.normal.textColor = CTxt;
-            GUI.Label(new Rect(r.x + pad + 64, r.y + 14, w - pad * 2 - 68, 34), Loc.T("冰谱"), stName);
-            var stVer = new GUIStyle(GUI.skin.label) { fontSize = 14, alignment = TextAnchor.MiddleLeft };
-            stVer.normal.textColor = CDim;
-            GUI.Label(new Rect(r.x + pad + 66, r.y + 48, w - pad * 2 - 70, 20),
-                      "Bing Chart · v" + Version + "    A Dance of Fire and Ice", stVer);
-
-            // ---- 第二行：语言（文A 图标 + 三个大一点的方块，限宽不拉伸）----
-            float ly = r.y + 78;
-            GUI.DrawTexture(new Rect(r.x + pad + 4, ly + 6, 26, 26), Icons.LangA);
-            var stLbl = new GUIStyle(GUI.skin.label) { fontSize = 15, alignment = TextAnchor.MiddleLeft };
-            stLbl.normal.textColor = CDim;
-            GUI.Label(new Rect(r.x + pad + 38, ly + 8, 62, 22), Loc.T("语言"), stLbl);
-
-            float segX = r.x + pad + 92;
-            float segW = 108f, segH = 36f, segGap = 8f;
-            // 用 KR 而不是 한：中文字体（雅黑/宋体/黑体/等线）全都没有韩文字形，
-            // 韩文只在 malgun.ttf 里。Unity 的系统字体回退能否同时找到中文+韩文字体无法保证，
-            // 一旦找不到「한」就是一个方框。纯字母的 KR 在任何字体里都有。
-            string[] labels = { "中", "EN", "KR" };
-            string[] tips = { "简体中文", "English", "한국어" };
-            for (int i = 0; i < 3; i++)
-            {
-                var b = new Rect(segX + (segW + segGap) * i, ly + 2, segW, segH);
-                bool sel = cfg.LangIndex == i;
-                bool hov = b.Contains(Event.current.mousePosition);
-                Icons.RoundPanel(b, 7f, sel ? CSegOn : (hov ? CSegHover : CSegOff),
-                                 sel ? 2f : 0f, CAcc);
-                bool korean = i == 2;
-                if (korean && Icons.LangKo != null)
-                {
-                    // 韩文用预渲染的透明图（白色），这里只染色
-                    float g = 24f;
-                    GUI.color = sel ? Color.white : CDim;
-                    GUI.DrawTexture(new Rect(b.x + (b.width - g) * 0.5f, b.y + (b.height - g) * 0.5f, g, g),
-                                    Icons.LangKo);
-                    GUI.color = Color.white;
-                }
-                else
-                {
-                    var st = new GUIStyle(GUI.skin.label) { fontSize = 19, alignment = TextAnchor.MiddleCenter };
-                    st.normal.textColor = sel ? Color.white : CDim;
-                    if (sel) st.fontStyle = FontStyle.Bold;
-                    GUI.Label(b, labels[i], st);
-                }
-                if (hov && Event.current.type == EventType.MouseDown && Event.current.button == 0)
-                {
-                    cfg.LangIndex = i; Event.current.Use(); SaveConfig();
-                    Overlay.Toast("语言 → " + tips[i]);
-                }
-            }
-
-            // ---- 第三行：设置按钮（限宽，不铺满整行）----
-            var br = new Rect(r.x + pad + 2, r.y + 126, 260f, 46f);
-            bool bh = br.Contains(Event.current.mousePosition);
-            Icons.RoundPanel(br, 10f, bh ? CBtnHover : CBtn, 2f,
-                             bh ? CAcc : new Color(0.45f, 0.75f, 0.95f, 0.45f));
-            GUI.color = Color.white;
-            GUI.DrawTexture(new Rect(br.x + 22, br.y + 11, 24, 24), Icons.Gear);
-            var stBtn = new GUIStyle(GUI.skin.label) { fontSize = 20, fontStyle = FontStyle.Bold, alignment = TextAnchor.MiddleLeft };
-            stBtn.normal.textColor = Color.white;
-            GUI.Label(new Rect(br.x + 56, br.y, 180, br.height), Loc.T("设置"), stBtn);
-            if (bh && Event.current.type == EventType.MouseDown && Event.current.button == 0)
-            { UiSettingsOpen = true; Event.current.Use(); }
-
-            // ---- 状态行 ----
-            var stSt = new GUIStyle(GUI.skin.label) { fontSize = 14, alignment = TextAnchor.MiddleLeft };
-            stSt.normal.textColor = CDim;
-            string line = UiSettingsOpen ? Loc.T("设置页已在游戏画面打开")
-                : (string.IsNullOrEmpty(CurrentSongKey) ? Loc.T("进关卡后按 ") + HotkeyText() + Loc.T(" 转冰谱")
-                   : (CurrentSongTitle.Length > 0 ? CurrentSongTitle : CurrentSongKey));
-            GUI.Label(new Rect(r.x + pad + 4, r.y + 178, w - pad * 2 - 8, 22), line, stSt);
-        }
+        public static void OnGUI(UnityModManager.ModEntry mod) => Overlay.Launcher();
 
         public static void OnSaveGUI(UnityModManager.ModEntry mod) { SaveConfig(); }
 
@@ -1607,41 +1627,6 @@ namespace BingChart
             catch { return null; }
         }
 
-        public static string FindChart(string dir)
-        {
-            try
-            {
-                string[] f = Directory.GetFiles(dir, "*.adofai");
-                if (f.Length > 0) return f[0];
-                f = Directory.GetFiles(dir, "*.adofa");
-                if (f.Length > 0) return f[0];
-            }
-            catch { }
-            return null;
-        }
-
-        public static string FindAudio2(string dir)
-        {
-            try
-            {
-                string[] f = Directory.GetFiles(dir, "*.mp3");
-                if (f.Length > 0) return f[0];
-            }
-            catch { }
-            return null;
-        }
-
-        public static string FindAudio(string dir)
-        {
-            try
-            {
-                string[] f = Directory.GetFiles(dir, "*.ogg");
-                if (f.Length > 0) return f[0];
-            }
-            catch { }
-            return null;
-        }
-
         static string MakeKey(string chartPath, string title)
         {
             string s = !string.IsNullOrEmpty(title) ? title : Path.GetFileNameWithoutExtension(chartPath);
@@ -1665,7 +1650,9 @@ namespace BingChart
                 {
                     p = Path.GetDirectoryName(p);
                     if (p == null) break;
-                    if (Directory.Exists(Path.Combine(p, "ffmpeg"))) return p;
+                    if (Directory.Exists(Path.Combine(p, "A Dance of Fire and Ice_Data")) ||
+                        Directory.Exists(Path.Combine(p, "Mods")) ||
+                        Directory.Exists(Path.Combine(p, "ffmpeg"))) return p;
                 }
             }
             catch { }
@@ -1687,121 +1674,24 @@ namespace BingChart
         {
             try
             {
-                if (!File.Exists(ConfigPath)) { SaveConfig(); return; }
-                string j = File.ReadAllText(ConfigPath, Encoding.UTF8);
-                cfg.Enabled = GetBool(j, "enabled", cfg.Enabled);
-                cfg.Volume = (float)GetNum(j, "volume", cfg.Volume);
-                cfg.IceFile = GetStr(j, "iceFile", cfg.IceFile);
-                cfg.IceLengthMs = (float)GetNum(j, "iceLenMs", cfg.IceLengthMs);
-                cfg.DensityCompensation = (float)GetNum(j, "densityComp", cfg.DensityCompensation);
-                cfg.ExtraOffsetMs = (float)GetNum(j, "offsetMs", cfg.ExtraOffsetMs);
-                cfg.PlaybackOffsetMs = (float)GetNum(j, "playOffsetMs", cfg.PlaybackOffsetMs);
-                cfg.PitchRelative = GetBool(j, "pitchRel", cfg.PitchRelative);
-                cfg.PitchCompress = (float)GetNum(j, "pitchComp", cfg.PitchCompress);
-                cfg.PitchMaxSemitone = (float)GetNum(j, "pitchMax", cfg.PitchMaxSemitone);
-                cfg.PitchLowHz = (float)GetNum(j, "pitchLo", cfg.PitchLowHz);
-                cfg.PitchHighHz = (float)GetNum(j, "pitchHi", cfg.PitchHighHz);
-                cfg.OpeningPercent = (float)GetNum(j, "pitchOpenPct", cfg.OpeningPercent);
-                cfg.HotkeyMain = GetStr(j, "hotkeyMain", cfg.HotkeyMain);
-                cfg.HotkeySub = GetStr(j, "hotkeySub", cfg.HotkeySub);
-                cfg.LangIndex = (int)GetNum(j, "lang", cfg.LangIndex);
-                cfg.AutoSwitch = GetBool(j, "autoSwitch", cfg.AutoSwitch);
-                cfg.ShowHintOnFail = GetBool(j, "showHint", cfg.ShowHintOnFail);
-                cfg.PressSemitone2 = (float)GetNum(j, "press2", cfg.PressSemitone2);
-                cfg.PressSemitone3 = (float)GetNum(j, "press3", cfg.PressSemitone3);
-                cfg.PressSemitone4 = (float)GetNum(j, "press4", cfg.PressSemitone4);
-                cfg.UseConstantSegmentPitch = GetBool(j, "constantPitch", cfg.UseConstantSegmentPitch);
-                cfg.ConstantAudioWeight = (float)GetNum(j, "constantAudioW", cfg.ConstantAudioWeight);
-                cfg.ConstantMaxShift = (float)GetNum(j, "constantMaxShift", cfg.ConstantMaxShift);
-                cfg.MultiTapUseAudio = GetBool(j, "mtAudio", cfg.MultiTapUseAudio);
-                cfg.MultiTapGapMs = (float)GetNum(j, "mtGapMs", cfg.MultiTapGapMs);
-                cfg.MultiTapMaxCluster = (int)GetNum(j, "mtMaxCluster", cfg.MultiTapMaxCluster);
-                cfg.ChartOnlyFallback = GetBool(j, "chartOnly", cfg.ChartOnlyFallback);
-                cfg.TailSeconds = (float)GetNum(j, "tail", cfg.TailSeconds);
-                cfg.OnsetSensitivity = (float)GetNum(j, "onsetSens", cfg.OnsetSensitivity);
-                FirstRun = (int)GetNum(j, "firstRun", 0);
+                if (File.Exists(ConfigPath))
+                    cfg = Config.Read(File.ReadAllText(ConfigPath, Encoding.UTF8), out FirstRun);
                 Loc.Lang = cfg.LangIndex;
-                HintNeverAgain = GetBool(j, "hintNever", false);
-                // ★「知道了」只关掉**本次启动**的提示，不写进配置。
-                //   只有勾了「不再提醒」才永久关闭。
-                //   （旧版把 hintAck 存了盘，用户点过一次「知道了」以后就再也看不到提示了 —— 用户反馈的正是这个。）
-                hintAcknowledged = false;
-                if (cfg.Volume < 0) cfg.Volume = 0;
-                if (cfg.Volume > 1) cfg.Volume = 1;
-                if (cfg.LangIndex < 0 || cfg.LangIndex > 2) cfg.LangIndex = 0;
+                lastJson = cfg.Serialize(FirstRun);
             }
-            catch { }
+            catch (Exception ex) { Entry.Logger.Error("读取冰谱配置失败 " + ex.Message); }
         }
 
         public static void SaveConfig()
         {
             try
             {
-                var sb = new StringBuilder();
-                sb.Append("{\n");
-                B(sb, "enabled", cfg.Enabled);
-                N(sb, "volume", cfg.Volume);
-                S(sb, "iceFile", cfg.IceFile);
-                N(sb, "iceLenMs", cfg.IceLengthMs);
-                N(sb, "densityComp", cfg.DensityCompensation);
-                N(sb, "offsetMs", cfg.ExtraOffsetMs);
-                N(sb, "playOffsetMs", cfg.PlaybackOffsetMs);
-                B(sb, "pitchRel", cfg.PitchRelative);
-                N(sb, "pitchComp", cfg.PitchCompress);
-                N(sb, "pitchMax", cfg.PitchMaxSemitone);
-                N(sb, "pitchLo", cfg.PitchLowHz);
-                N(sb, "pitchHi", cfg.PitchHighHz);
-                N(sb, "pitchOpenPct", cfg.OpeningPercent);
-                S(sb, "hotkeyMain", cfg.HotkeyMain);
-                S(sb, "hotkeySub", cfg.HotkeySub);
-                N(sb, "lang", cfg.LangIndex);
-                B(sb, "autoSwitch", cfg.AutoSwitch);
-                B(sb, "showHint", cfg.ShowHintOnFail);
-                N(sb, "press2", cfg.PressSemitone2);
-                N(sb, "press3", cfg.PressSemitone3);
-                N(sb, "press4", cfg.PressSemitone4);
-                B(sb, "constantPitch", cfg.UseConstantSegmentPitch);
-                N(sb, "constantAudioW", cfg.ConstantAudioWeight);
-                N(sb, "constantMaxShift", cfg.ConstantMaxShift);
-                B(sb, "mtAudio", cfg.MultiTapUseAudio);
-                N(sb, "mtGapMs", cfg.MultiTapGapMs);
-                N(sb, "mtMaxCluster", cfg.MultiTapMaxCluster);
-                B(sb, "chartOnly", cfg.ChartOnlyFallback);
-                N(sb, "tail", cfg.TailSeconds);
-                N(sb, "onsetSens", cfg.OnsetSensitivity);
-                N(sb, "firstRun", FirstRun);
-                B(sb, "hintNever", HintNeverAgain);
-                sb.Append("\n}");
-                string json = sb.ToString();
+                string json = cfg.Serialize(FirstRun);
                 if (json == lastJson) return;
-                lastJson = json;
                 File.WriteAllText(ConfigPath, json, Encoding.UTF8);
+                lastJson = json;
             }
-            catch { }
-        }
-
-        static void B(StringBuilder sb, string k, bool v) { sb.Append("  \"").Append(k).Append("\": ").Append(v ? "true" : "false").Append(",\n"); }
-        static void N(StringBuilder sb, string k, float v) { sb.Append("  \"").Append(k).Append("\": ").Append(v.ToString("0.###", CultureInfo.InvariantCulture)).Append(",\n"); }
-        static void N(StringBuilder sb, string k, int v) { sb.Append("  \"").Append(k).Append("\": ").Append(v).Append(",\n"); }
-        static void S(StringBuilder sb, string k, string v)
-        { sb.Append("  \"").Append(k).Append("\": \"").Append((v ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"")).Append("\",\n"); }
-
-        static bool GetBool(string j, string k, bool def)
-        {
-            var m = System.Text.RegularExpressions.Regex.Match(j, "\"" + k + "\"\\s*:\\s*(true|false)");
-            return m.Success ? m.Groups[1].Value == "true" : def;
-        }
-        static double GetNum(string j, string k, double def)
-        {
-            var m = System.Text.RegularExpressions.Regex.Match(j, "\"" + k + "\"\\s*:\\s*(-?[0-9]*\\.?[0-9]+)");
-            if (!m.Success) return def;
-            double d;
-            return double.TryParse(m.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out d) ? d : def;
-        }
-        static string GetStr(string j, string k, string def)
-        {
-            var m = System.Text.RegularExpressions.Regex.Match(j, "\"" + k + "\"\\s*:\\s*\"([^\"]*)\"");
-            return m.Success ? m.Groups[1].Value : def;
+            catch (Exception ex) { Entry.Logger.Error("保存冰谱配置失败 " + ex.Message); }
         }
     }
 }
